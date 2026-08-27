@@ -1,0 +1,241 @@
+; Hughes_GSL_2020 Figure 7 basic model, scaled PFC2D template
+; Geometry requested here: particle bed length = 300, bed thickness = 20,
+; 10 layers, side-wall height = 50.
+; Total shortening = 100, driven by the left wall.
+;
+; This reproduces the mechanical idea of the first basic model:
+; low inter-particle friction, low cohesive bond strength, weak bedding
+; interfaces, fixed base/right wall, and left-wall shortening.
+
+model new
+model title "Hughes 2020 basic low-friction low-bond model, 300 by 20"
+model random 10001
+model large-strain on
+model mechanical timestep auto
+
+; -------------------------
+; Parameters
+; -------------------------
+[lx = 300.0]
+[ly = 20.0]
+[wall_height = 50.0]
+[nlayer = 10]
+[layer_thick = ly / nlayer]
+[shortening_total = 100.0]
+
+; Particle size should be small enough to resolve 2-unit layers.
+; These defaults keep the 120 x 20 model testable on a desktop.
+; Use 0.08-0.12 only for high-resolution production runs.
+[rmin = 0.35]
+[rmax = 0.45]
+[target_porosity = 0.16]
+
+; Basic model: low friction + low bond strength.
+; These are modelling-scale values and should be calibrated for a final study.
+[rho = 2600.0]
+[emod = 1.0e8]
+[kratio = 2.5]
+[ball_fric = 0.15]
+[wall_fric_base = 0.30]
+[wall_fric_side = 0.0]
+[pb_ten = 5.0e6]
+[pb_coh = 5.0e6]
+[pb_fa = 30.0]
+
+; Weak bedding contacts approximate the 100 m weak layers in the paper.
+[weak_fric = 0.15]
+[weak_pb_ten = 5.0e6]
+[weak_pb_coh = 5.0e6]
+
+; Quasi-static cycling control.
+[calm_interval = 100]
+[settle_ratio = 1.0e-4]
+[loading_steps = 20]
+[move_per_step = shortening_total / loading_steps]
+[drive_vel = 0.5]
+[load_target = 0.0]
+
+; Gravity acts downward in the y direction.
+[gravity_y = -9.8]
+
+; -------------------------
+; Domain and walls
+; -------------------------
+model domain extent [-0.1*lx] [1.05*lx] [-0.2*wall_height] [1.2*wall_height]
+model gravity 0.0 [gravity_y]
+
+; PFC box wall IDs follow the common order used in many PFC2D examples:
+; 1 = bottom, 2 = right, 3 = top, 4 = left.
+wall generate box 0.0 [lx] 0.0 [wall_height]
+
+; -------------------------
+; Contact model and particles
+; -------------------------
+contact cmat default type ball-ball model linearpbond             ...
+    method deformability emod [emod] kratio [kratio]              ...
+    property fric [ball_fric] pb_ten [pb_ten] pb_coh [pb_coh] pb_fa [pb_fa]
+
+contact cmat default type ball-facet model linear                 ...
+    method deformability emod [emod] kratio [kratio]              ...
+    property fric [wall_fric_side]
+
+ball distribute porosity [target_porosity] radius [rmin] [rmax] box 0.0 [lx] 0.0 [ly]
+ball attribute density [rho] damp 0.7
+
+; Assign layer groups from particle elevation.
+fish define assign_layers
+    loop foreach local bp ball.list
+        local y = ball.pos.y(bp)
+        local lid = math.floor(y / layer_thick) + 1
+        if lid < 1 then
+            lid = 1
+        endif
+        if lid > nlayer then
+            lid = nlayer
+        endif
+        ball.group(bp) = string.build("layer_%1", lid)
+        if lid <= 2 then
+            ball.group(bp,'color') = 'black'
+        else if lid <= 4 then
+            ball.group(bp,'color') = 'gray'
+        else if lid <= 6 then
+            ball.group(bp,'color') = 'blue'
+        else if lid <= 8 then
+            ball.group(bp,'color') = 'green'
+        else
+            ball.group(bp,'color') = 'yellow'
+        endif
+    endloop
+end
+@assign_layers
+
+; Display grouping for plotting. In the Plot view, set ball coloring to
+; "Group" and choose slot "color" to see these bands.
+ball group 'color = black'  range position-y 0.0 [2.0*layer_thick]
+ball group 'color = gray'   range position-y [2.0*layer_thick] [4.0*layer_thick]
+ball group 'color = blue'   range position-y [4.0*layer_thick] [6.0*layer_thick]
+ball group 'color = green'  range position-y [6.0*layer_thick] [8.0*layer_thick]
+ball group 'color = yellow' range position-y [8.0*layer_thick] [10.0*layer_thick]
+
+; Let the particles settle under gravity first, then reset displacements before
+; installing bonds and starting horizontal loading.
+model clean
+model cycle 2000 calm [calm_interval]
+model solve ratio-average [settle_ratio]
+ball attribute displacement multiply 0.0
+wall attribute displacement multiply 0.0
+
+contact method bond gap [0.2*rmax]
+
+; Make contacts that cross layer boundaries weak, creating bedding interfaces.
+fish define weaken_bedding_contacts
+    loop foreach local cp contact.list
+        local e1 = contact.end1(cp)
+        local e2 = contact.end2(cp)
+        if type.pointer.name(e1) = "ball" then
+            if type.pointer.name(e2) = "ball" then
+                local y1 = ball.pos.y(e1)
+                local y2 = ball.pos.y(e2)
+                local l1 = math.floor(y1 / layer_thick)
+                local l2 = math.floor(y2 / layer_thick)
+                if l1 # l2 then
+                    contact.prop(cp,"fric") = weak_fric
+                    contact.prop(cp,"pb_ten") = weak_pb_ten
+                    contact.prop(cp,"pb_coh") = weak_pb_coh
+                endif
+            endif
+        endif
+    endloop
+end
+@weaken_bedding_contacts
+
+; Wall friction: base rougher, side walls frictionless.
+wall property 'fric' [wall_fric_base] range id 1
+wall property 'fric' [wall_fric_side] range id 2
+wall property 'fric' [wall_fric_side] range id 3
+wall property 'fric' [wall_fric_side] range id 4
+
+; -------------------------
+; Histories
+; -------------------------
+fish define wall_init
+    wp_bottom = wall.find(1)
+    wp_right = wall.find(2)
+    wp_top = wall.find(3)
+    wp_left = wall.find(4)
+end
+@wall_init
+
+fish define current_shortening
+    current_shortening = wall.disp.x(wp_left)
+end
+
+fish define axial_force
+    axial_force = math.abs(wall.force.contact.x(wp_left))
+end
+
+history interval 100
+history id 1 @current_shortening
+history id 2 @axial_force
+
+; -------------------------
+; Boundary conditions and shortening
+; -------------------------
+wall attribute velocity-x 0.0 velocity-y 0.0
+wall attribute velocity-x [drive_vel] range id 4
+
+fish define halt_at_load_target
+    if current_shortening >= load_target then
+        halt_at_load_target = 1
+    else
+        halt_at_load_target = 0
+    endif
+end
+
+; Twenty continuous velocity-loading stages. The wall does not jump through
+; particles; it advances through PFC cycles until each displacement target is
+; reached, keeping ball-wall contacts active during compression.
+[load_target = 1.0 * move_per_step]
+model solve fish-halt @halt_at_load_target
+[load_target = 2.0 * move_per_step]
+model solve fish-halt @halt_at_load_target
+[load_target = 3.0 * move_per_step]
+model solve fish-halt @halt_at_load_target
+[load_target = 4.0 * move_per_step]
+model solve fish-halt @halt_at_load_target
+[load_target = 5.0 * move_per_step]
+model solve fish-halt @halt_at_load_target
+[load_target = 6.0 * move_per_step]
+model solve fish-halt @halt_at_load_target
+[load_target = 7.0 * move_per_step]
+model solve fish-halt @halt_at_load_target
+[load_target = 8.0 * move_per_step]
+model solve fish-halt @halt_at_load_target
+[load_target = 9.0 * move_per_step]
+model solve fish-halt @halt_at_load_target
+[load_target = 10.0 * move_per_step]
+model solve fish-halt @halt_at_load_target
+[load_target = 11.0 * move_per_step]
+model solve fish-halt @halt_at_load_target
+[load_target = 12.0 * move_per_step]
+model solve fish-halt @halt_at_load_target
+[load_target = 13.0 * move_per_step]
+model solve fish-halt @halt_at_load_target
+[load_target = 14.0 * move_per_step]
+model solve fish-halt @halt_at_load_target
+[load_target = 15.0 * move_per_step]
+model solve fish-halt @halt_at_load_target
+[load_target = 16.0 * move_per_step]
+model solve fish-halt @halt_at_load_target
+[load_target = 17.0 * move_per_step]
+model solve fish-halt @halt_at_load_target
+[load_target = 18.0 * move_per_step]
+model solve fish-halt @halt_at_load_target
+[load_target = 19.0 * move_per_step]
+model solve fish-halt @halt_at_load_target
+[load_target = 20.0 * move_per_step]
+model solve fish-halt @halt_at_load_target
+
+wall attribute velocity-x 0.0 velocity-y 0.0
+
+model save "hughes_basic_120x20_wall50_short80"
